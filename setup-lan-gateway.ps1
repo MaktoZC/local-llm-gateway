@@ -17,10 +17,12 @@
 #   powershell -ExecutionPolicy Bypass -File .\setup-lan-gateway.ps1 -BackendPort 1234 -BackendKey <后端key>
 # =============================================================
 param(
-    [string]$InstallDir = (Join-Path $env:USERPROFILE "lan-llm-gateway"),
+    [string]$InstallDir = (Join-Path $env:USERPROFILE "local-llm-gateway"),
     [int]$Port = 8090,
     [switch]$SkipFirewall,
     [switch]$SkipAutostart,
+    [switch]$Local,                       # 仅本机：绑 127.0.0.1 + 不建防火墙规则
+    [int]$RateMax = 300,                  # 每 IP 每窗口请求数；0 = 不限（回环永远不限）
     [string]$BackendHost = "127.0.0.1",
     [int]$BackendPort = 0,
     [string]$BackendKey = "",
@@ -29,21 +31,48 @@ param(
 $ErrorActionPreference = "Stop"
 $SkillDir = $PSScriptRoot
 
-Write-Host "=== LAN LLM Gateway 部署 ==="
+# --- -Local 是 -BindAddress 127.0.0.1 + -SkipFirewall 的快捷写法 ---
+if ($Local) {
+    if (-not $BindAddress) { $BindAddress = "127.0.0.1" }
+    $SkipFirewall = $true
+}
+$loopbackOnly = ($BindAddress -eq "127.0.0.1" -or $BindAddress -eq "::1")
+
+Write-Host "=== Local LLM Gateway 部署（多引擎聚合） ==="
 Write-Host "安装目录: $InstallDir"
 Write-Host "端口    : $Port（明文 HTTP）"
-if ($BackendPort -gt 0) {
-    Write-Host "后端    : http://${BackendHost}:${BackendPort}（固定后端，不探测 llama-server）"
+if ($loopbackOnly) {
+    Write-Host "绑定    : 127.0.0.1（仅本机，局域网不可达）"
+} elseif ($BindAddress) {
+    Write-Host "绑定    : $BindAddress（自动补 127.0.0.1 供本机探测）"
 } else {
-    Write-Host "后端    : 自动探测 llama-server.exe（Bionic / LM Studio）"
+    Write-Host "绑定    : 所有网卡（局域网可访问）"
+}
+if ($BackendPort -gt 0) {
+    Write-Host "后端    : http://${BackendHost}:${BackendPort}（固定后端，写入 backend.json）"
+} else {
+    Write-Host "后端    : 自动发现（Strata 实例 / llama-server / Ollama / LM Studio / engines.json）"
 }
 Write-Host ""
 
 # --- 1) 复制运行文件 ---
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+
+# 端口占用预检：同一端口已有网关在跑时，新守护会陷入崩溃循环
+$busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($busy) {
+    Write-Warning "端口 $Port 已被 pid $($busy.OwningProcess) 占用（可能已有安装）。"
+    Write-Warning "请先停止该进程，或换一个 -Port；本次继续部署但守护可能无法启动。"
+}
+
 Copy-Item (Join-Path $SkillDir "gateway8090.js") $InstallDir -Force
 Copy-Item (Join-Path $SkillDir "gateway-daemon.ps1") $InstallDir -Force
-Write-Host "[+] 已复制 gateway8090.js / gateway-daemon.ps1"
+if (Test-Path (Join-Path $SkillDir "router8090.js")) {
+    Copy-Item (Join-Path $SkillDir "router8090.js") $InstallDir -Force
+    Write-Host "[+] 已复制 gateway8090.js / gateway-daemon.ps1 / router8090.js（多引擎路由）"
+} else {
+    Write-Host "[+] 已复制 gateway8090.js / gateway-daemon.ps1"
+}
 
 # --- 1b) 固定后端（可选）---
 # Ollama（127.0.0.1:11434）、lms server start（127.0.0.1:1234）这类地址固定的后端，
@@ -68,13 +97,24 @@ if (-not (Test-Path $keyFile)) {
 }
 $key = (Get-Content $keyFile -Raw).Trim()
 
-# --- 2b) 收紧 Key 文件权限：只留 SYSTEM + Administrators（用 SID 避开系统语言差异）---
+# --- 2b) 收紧 Key 文件权限：只留 SYSTEM + Administrators + 当前用户 ---
+# 注意：/inheritance:r 会清空所有继承权限。如果这里不显式给当前用户读权限，
+# 那么以该用户身份运行的守护进程就读不到 Key（常见于 Administrators 是
+# "Group used for deny only" 的机器），表现为日志里 [FATAL] stable-api-key.txt missing。
+$me = "$env:USERDOMAIN\$env:USERNAME"
 try {
-    & icacls.exe $keyFile /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
+    & icacls.exe $keyFile /inheritance:r /grant:r "${me}:(R)" '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null
     if ($LASTEXITCODE -eq 0) {
-        Write-Host "[+] 已收紧 Key 文件权限（仅 SYSTEM + Administrators）"
+        # 收权后自检：读不到就回滚，绝不留下一个读不了的 Key
+        try {
+            $null = Get-Content $keyFile -Raw -ErrorAction Stop
+            Write-Host "[+] 已收紧 Key 文件权限（$me + SYSTEM + Administrators）"
+        } catch {
+            & icacls.exe $keyFile /grant "${me}:(R)" | Out-Null
+            Write-Warning "收紧后当前用户读不到 Key，已回滚为可读。请检查 ACL。"
+        }
     } else {
-        Write-Warning "收紧 Key 文件权限失败，请手动: icacls `"$keyFile`" /inheritance:r /grant:r *S-1-5-18:F *S-1-5-32-544:F"
+        Write-Warning "收紧 Key 文件权限失败，请手动: icacls `"$keyFile`" /inheritance:r /grant:r ${me}:R *S-1-5-18:F *S-1-5-32-544:F"
     }
 } catch {
     Write-Warning "收紧 Key 文件权限失败（非致命）: $($_.Exception.Message)"
@@ -136,14 +176,14 @@ function Add-GwFirewallRule([string]$name, [int]$port) {
     }
 }
 if (-not $SkipFirewall) {
-    Add-GwFirewallRule "LAN-LLM-Gateway-$Port" $Port
+    Add-GwFirewallRule "LOCAL-LLM-Gateway-$Port" $Port
 }
 
 # --- 4) 开机自启 ---
 $daemon = Join-Path $InstallDir "gateway-daemon.ps1"
 if (-not $SkipAutostart) {
     $startup = [Environment]::GetFolderPath('Startup')
-    $lnk = Join-Path $startup "LAN-LLM-Gateway.lnk"
+    $lnk = Join-Path $startup "LOCAL-LLM-Gateway.lnk"
     $wsh = New-Object -ComObject WScript.Shell
     $s = $wsh.CreateShortcut($lnk)
     $s.TargetPath = "$env:ComSpec"
@@ -156,7 +196,7 @@ if (-not $SkipAutostart) {
 
 # --- 5) 拉起守护进程 ---
 # 守护进程自带单实例锁：若已有实例在跑，这次拉起会直接退出，无害。
-$daemonArgs = @('-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File', "`"$daemon`"", '-Port', "$Port")
+$daemonArgs = @('-NoProfile','-WindowStyle','Hidden','-ExecutionPolicy','Bypass','-File', "`"$daemon`"", '-Port', "$Port", '-RateMax', "$RateMax")
 Start-Process -FilePath "powershell" -ArgumentList $daemonArgs -WindowStyle Hidden
 Write-Host "[+] 已请求启动守护进程"
 
@@ -165,8 +205,8 @@ $healthUrl = "http://127.0.0.1:$Port/health"
 
 Write-Host ""
 Write-Host "等待网关就绪 ..."
-$ok = $false            # 网关 + 后端都就绪
-$gwUp = $false          # 网关本身能应答（后端可能还没起来）
+$ok = $false            # 引擎清单里至少有一个活的
+$gwUp = $false          # 网关本身能应答（引擎可能还没起来）
 for ($i = 0; $i -lt 12; $i++) {
     Start-Sleep -Seconds 2
     try {
@@ -181,14 +221,28 @@ for ($i = 0; $i -lt 12; $i++) {
             $h = $sr.ReadToEnd()
         } finally { $resp.Close() }
 
+        $firstUp = -not $gwUp
         $gwUp = $true
-        Write-Host "health: $h"
-        if ($h -match '"backendReachable":true') { $ok = $true; break }
-        Write-Host "[..] 网关在跑，但后端尚未就绪（Bionic/LM Studio 后端是否已启动？）"
+        if ($firstUp) { Write-Host "health: $h" }
+
+        # v2：upstreams[].alive；v1：backendReachable
+        $hj = $null
+        try { $hj = $h | ConvertFrom-Json } catch {}
+        if ($hj -and ($hj.PSObject.Properties.Name -contains 'upstreams')) {
+            $alive = @($hj.upstreams | Where-Object { $_.alive })
+            if ($alive.Count -gt 0) { $ok = $true; break }
+            if ($firstUp) { Write-Host "[..] 网关在跑，但当前没有可用的本地引擎（模型未加载？稍后会自动发现）" }
+        } elseif ($hj -and $hj.backendReachable -eq $true) {
+            $ok = $true; break
+        } elseif ($firstUp) {
+            Write-Host "[..] 网关在跑，但后端尚未就绪（引擎是否已启动？）"
+        }
     } catch {
-        $m = $_.Exception.Message
-        if (-not $m -and $_.Exception.InnerException) { $m = $_.Exception.InnerException.Message }
-        Write-Host "[..] 网关尚未就绪 （$m）"
+        if (-not $gwUp) {
+            $m = $_.Exception.Message
+            if (-not $m -and $_.Exception.InnerException) { $m = $_.Exception.InnerException.Message }
+            Write-Host "[..] 网关尚未就绪 （$m）"
+        }
     }
 }
 
@@ -202,26 +256,36 @@ try {
 
 Write-Host ""
 Write-Host "================ 部署结果 ================"
-if ($ip) {
-    Write-Host "Base URL : http://${ip}:${Port}/v1"
+if ($loopbackOnly -or -not $ip) {
+    Write-Host "Base URL : http://127.0.0.1:${Port}/v1"
+    if ($loopbackOnly) { Write-Host "           （仅本机，局域网不可达）" }
 } else {
-    Write-Host "Base URL : http://<本机局域网IP>:${Port}/v1"
+    Write-Host "Base URL : http://${ip}:${Port}/v1"
+    Write-Host "           http://127.0.0.1:${Port}/v1（本机）"
 }
 Write-Host "API Key  : $key"
 Write-Host "健康检查 : $healthUrl"
+Write-Host "模型列表 : http://127.0.0.1:${Port}/v1/models（所有已发现引擎的合并清单）"
 Write-Host "日志     : $InstallDir\gateway-daemon.log"
 Write-Host "==========================================="
 
 if (-not $ok) {
     Write-Host ""
     if ($gwUp) {
-        # 网关自己在应答，只是后端没就绪：部署是成功的，守护进程会在后端出现后自动接入
-        Write-Host "提示: 网关已就绪，但 Bionic/LM Studio 后端当前未就绪（未加载模型？）。"
-        Write-Host "      后端起来后守护进程会自动接入，无需重跑本脚本。"
+        # 网关自己在应答，只是还没发现引擎：部署是成功的，守护会在引擎出现后自动接入
+        Write-Host "提示: 网关已就绪，但当前没有发现本地引擎（模型未加载？）。"
+        Write-Host "      引擎起来后守护进程会自动发现，无需重跑本脚本。"
         Write-Host ""
         exit 0
     }
-    Write-Host "注意: 网关可能尚未就绪。请确认 Bionic/LM Studio 后端已加载模型，"
-    Write-Host "       稍后重试健康检查；守护进程会在后端就绪后自动接入。"
+    Write-Host "注意: 网关未能启动。下面是守护日志尾部，先看这里再查别的："
+    $dlog = Join-Path $InstallDir "gateway-daemon.log"
+    if (Test-Path $dlog) {
+        Write-Host "----- gateway-daemon.log (tail 15) -----"
+        Get-Content $dlog -Tail 15 | ForEach-Object { Write-Host "  $_" }
+        Write-Host "---------------------------------------"
+    } else {
+        Write-Host "  (没有 gateway-daemon.log，守护可能根本没跑起来)"
+    }
     exit 1
 }
