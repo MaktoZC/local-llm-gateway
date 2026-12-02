@@ -1,0 +1,15 @@
+# Local API key (treat as a password; never commit)
+stable-api-key.txt
+
+# Local backend configuration (may contain provider keys)
+backend.json
+
+# Machine-specific bind address
+gateway-bind.txt
+
+# Runtime logs
+*.log
+
+# OS metadata
+Thumbs.db
+.DS_Store
